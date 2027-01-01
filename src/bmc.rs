@@ -72,6 +72,7 @@ pub struct Sensor {
     pub label: String,
     pub rpm: bool,
     pub value: Option<f32>,
+    pub error: Option<String>,
     number: u8,
     format: u8,
     m: f32,
@@ -82,6 +83,13 @@ fn signed(x: u16, bits: u8) -> f32 {
     (((x << (16 - bits)) as i16) >> (16 - bits)) as f32
 }
 impl Sensor {
+    pub fn reading(&self) -> String {
+        match self.value {
+            Some(v) if self.rpm => format!("{v:.0} RPM"),
+            Some(v) => format!("{v:.1} °C"),
+            None => "无读数".into(),
+        }
+    }
     // Full sensor record body (excluding the 5-byte common header).
     fn parse(r: &[u8]) -> Option<Self> {
         if r.len() < 43 || r[0] != 0x20 || r[1] & 3 != 0 || r[18] & 127 != 0 || r[15] >> 6 == 3 {
@@ -103,6 +111,7 @@ impl Sensor {
             b: coeff(21) * 10_f32.powi(signed((r[24] & 15).into(), 4) as i32),
             scale: 10_f32.powi(signed((r[24] >> 4).into(), 4) as i32),
             value: None,
+            error: None,
         })
     }
     fn decode(&self, r: &[u8]) -> Option<f32> {
@@ -166,8 +175,24 @@ pub fn update(s: &impl Transport, list: &mut [Sensor], only: Option<&Config>) ->
             continue;
         }
         v.value = None;
-        let r = s.request(4, 0x2d, &[v.number])?;
-        v.value = v.decode(&r);
+        // Keep a failed channel visible without discarding unrelated readings.
+        v.error = match s.request(4, 0x2d, &[v.number]) {
+            Err(e) => Some(e),
+            Ok(r) => {
+                v.value = v.decode(&r);
+                if v.value.is_some() {
+                    None
+                } else if r.len() < 2 {
+                    Some("回复长度不足".into())
+                } else if r[1] & 0x20 != 0 {
+                    Some("BMC 标记读数不可用".into())
+                } else if r[1] & 0x40 == 0 {
+                    Some("BMC 未启用该传感器扫描".into())
+                } else {
+                    Some("读数超出有效范围".into())
+                }
+            }
+        };
     }
     Ok(())
 }
@@ -175,9 +200,15 @@ pub fn temperature(c: &Config, list: &[Sensor]) -> Res<f32> {
     let get = |n: &str| {
         list.iter()
             .find(|s| !s.rpm && s.label == n)
-            .and_then(|s| s.value)
-            .ok_or("所选传感器无有效读数")
+            .ok_or_else(|| format!("未发现温度传感器 {n}"))
+            .and_then(|s| {
+                s.value
+                    .ok_or_else(|| format!("{n}：{}", s.error.as_deref().unwrap_or("无有效读数")))
+            })
     };
+    if c.primary.is_empty() {
+        return Err("请选择主传感器".into());
+    }
     let a = get(&c.primary)?;
     Ok(if c.secondary.is_empty() {
         a

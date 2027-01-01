@@ -44,6 +44,18 @@ pub fn valid(p: &[Point]) -> bool {
             .all(|w| w[1].temperature - w[0].temperature >= 1. && w[0].speed <= w[1].speed)
 }
 impl State {
+    pub fn sync_temperature(&mut self, c: &Config) {
+        // The preview is informational only. Control always requires explicit selection.
+        self.temp = if c.primary.is_empty() {
+            self.sensors
+                .iter()
+                .filter(|s| !s.rpm)
+                .filter_map(|s| s.value)
+                .reduce(f32::max)
+        } else {
+            temperature(c, &self.sensors).ok()
+        };
+    }
     pub fn mode(&self) -> &'static str {
         if self.emergency {
             "紧急全速"
@@ -92,16 +104,40 @@ impl State {
     }
     fn run(&mut self, c: &Config, op: Op, s: &impl Transport) -> Res<String> {
         let p = match op {
-            Op::Test => return Ok("已连接 Dell iDRAC".into()),
             Op::Reset => {
                 self.restore(s)?;
                 return Ok("已恢复 BMC 自动模式".into());
             }
-            Op::Scan => {
-                self.sensors = discover(s)?;
+            Op::Test | Op::Scan => {
+                let prefix = if op == Op::Test {
+                    "连接成功 · "
+                } else {
+                    ""
+                };
+                self.sensors = discover(s).map_err(|e| format!("{prefix}扫描失败：{e}"))?;
                 update(s, &mut self.sensors, None)?;
-                self.temp = temperature(c, &self.sensors).ok();
-                return Ok(format!("已读取 {} 个传感器", self.sensors.len()));
+                self.sync_temperature(c);
+                let temps = self.sensors.iter().filter(|s| !s.rpm).count();
+                let valid = self
+                    .sensors
+                    .iter()
+                    .filter(|s| !s.rpm && s.value.is_some())
+                    .count();
+                let fans = self.sensors.len() - temps;
+                let hint = if temps == 0 {
+                    " · 未发现支持的温度记录"
+                } else if valid == 0 {
+                    " · 请打开传感器列表查看原因"
+                } else if !c.primary.is_empty() && self.temp.is_none() {
+                    " · 请重新选择有效温度"
+                } else if c.primary.is_empty() {
+                    " · 请选择主传感器"
+                } else {
+                    ""
+                };
+                return Ok(format!(
+                    "{prefix}温度 {valid}/{temps} 可用 · 风扇 {fans}{hint}"
+                ));
             }
             Op::Manual => c.speed_percent,
             Op::Auto | Op::Tick => {
@@ -148,9 +184,14 @@ impl State {
             },
             Err(e) => e.clone(),
         };
-        if matches!(op, Op::Auto | Op::Tick | Op::Scan) {
+        if matches!(op, Op::Auto | Op::Tick | Op::Scan | Op::Test) {
             self.temp = None;
-            self.sensors.clear();
+            for sensor in &mut self.sensors {
+                sensor.value = None;
+                if sensor.error.is_none() {
+                    sensor.error = Some("需要重新刷新".into())
+                }
+            }
         }
         if op == Op::Reset || self.controlled && matches!(op, Op::Manual | Op::Auto | Op::Tick) {
             self.auto = false;

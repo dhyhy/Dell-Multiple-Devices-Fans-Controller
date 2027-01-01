@@ -186,7 +186,87 @@ fn presets(ui: &mut Ui, c: &mut Config) {
         }
     });
 }
-fn strategy(ui: &mut Ui, c: &mut Config, st: &State) {
+fn choose_sensor(ui: &mut Ui, c: &mut Config, label: &str) {
+    ui.horizontal(|ui| {
+        if ui.selectable_label(c.primary == label, "主选").clicked() {
+            c.primary = label.into();
+            if c.secondary == label {
+                c.secondary.clear();
+            }
+        }
+        if ui
+            .add_enabled(
+                c.primary != label,
+                Button::new("辅助").selected(c.secondary == label),
+            )
+            .clicked()
+        {
+            if c.secondary == label {
+                c.secondary.clear()
+            } else {
+                c.secondary = label.into()
+            }
+        }
+    });
+}
+fn readings(ui: &mut Ui, c: &mut Config, st: &mut State, lock: bool, sensors: &mut bool) {
+    if st.sensors.is_empty() {
+        return;
+    }
+    card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.set_height(62.);
+            ui.vertical(|ui| {
+                title(ui, "最近读数");
+                if button(ui, "查看全部", false) {
+                    *sensors = true
+                }
+            });
+            ui.add(Separator::default().vertical().spacing(6.));
+            if !st.sensors.iter().any(|s| !s.rpm) {
+                ui.colored_label(RED, "仅发现风扇记录，无法选择温度。请查看传感器列表。");
+            } else {
+                ScrollArea::horizontal()
+                    .id_salt("temperature_cards")
+                    .max_height(66.)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            for s in st.sensors.iter().filter(|s| !s.rpm) {
+                                ui.push_id(&s.label, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(184.);
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized(
+                                                [103., 20.],
+                                                Label::new(&s.label).truncate(),
+                                            )
+                                            .on_hover_text(&s.label);
+                                            ui.colored_label(
+                                                if s.value.is_some() { TEAL } else { RED },
+                                                s.reading(),
+                                            )
+                                            .on_hover_text(
+                                                s.error.as_deref().unwrap_or("最近一次有效读数"),
+                                            );
+                                        });
+                                        ui.add_enabled_ui(!lock, |ui| {
+                                            choose_sensor(ui, c, &s.label)
+                                        });
+                                    })
+                                });
+                                ui.separator();
+                            }
+                        });
+                    });
+            }
+        });
+    });
+    st.sync_temperature(c);
+    ui.add_space(6.);
+}
+fn strategy(ui: &mut Ui, c: &mut Config, st: &mut State) {
     title(ui, "温控策略");
     ui.add_space(6.);
     for (label, v) in [
@@ -195,23 +275,39 @@ fn strategy(ui: &mut Ui, c: &mut Config, st: &State) {
     ] {
         ui.horizontal(|ui| {
             ui.label(label);
+            let selected = if v.is_empty() {
+                "未选择".to_string()
+            } else {
+                st.sensors
+                    .iter()
+                    .find(|s| !s.rpm && &s.label == v)
+                    .map_or_else(
+                        || format!("{}  ·  请刷新", v),
+                        |s| format!("{}   {}", v, s.reading()),
+                    )
+            };
             ComboBox::from_id_salt(label)
-                .width(240.)
-                .selected_text(if v.is_empty() {
-                    "未选择"
-                } else {
-                    v.as_str()
-                })
+                .width(252.)
+                .selected_text(selected)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(v, String::new(), "未选择");
-                    for s in &st.sensors {
-                        if !s.rpm {
-                            ui.selectable_value(v, s.label.clone(), &s.label);
-                        }
+                    if !st.sensors.iter().any(|s| !s.rpm) {
+                        ui.label("请先刷新温度读数");
+                    }
+                    for s in st.sensors.iter().filter(|s| !s.rpm) {
+                        ui.selectable_value(
+                            v,
+                            s.label.clone(),
+                            format!("{}    {}", s.label, s.reading()),
+                        );
                     }
                 });
         });
     }
+    if c.secondary == c.primary {
+        c.secondary.clear()
+    }
+    st.sync_temperature(c);
     ui.add_space(4.);
     Grid::new("limits").spacing([9., 8.]).show(ui, |ui| {
         ui.label("轮询间隔");
@@ -302,10 +398,15 @@ fn dashboard(ui: &mut Ui, d: &mut Device, sensors: &mut bool) -> Option<Op> {
         });
     });
     ui.add_space(6.);
+    readings(ui, c, st, lock, sensors);
     ui.columns(3, |cols| {
         for (col, (label, value)) in cols.iter_mut().zip([
             (
-                "控制温度",
+                if c.primary.is_empty() && st.temp.is_some() {
+                    "最高温度预览 · 未选主传感器"
+                } else {
+                    "控制温度"
+                },
                 st.temp.map_or("— °C".into(), |v| format!("{v:.1} °C")),
             ),
             (
@@ -507,7 +608,7 @@ impl App {
         );
         ui.colored_label(
             Color32::from_rgb(104, 224, 211),
-            "DELL    /    IPMI      4.0",
+            "DELL    /    IPMI      4.0.1",
         );
         ui.add_space(12.);
         if ui
@@ -663,18 +764,39 @@ impl eframe::App for App {
             .open(&mut self.sensors)
             .vscroll(true)
             .show(ctx, |ui| {
-                let d = &self.devices[self.selected];
+                let d = &mut self.devices[self.selected];
+                let edit = enabled && !d.busy() && !d.st.auto;
                 if d.st.sensors.is_empty() {
-                    ui.label("请先刷新读数");
+                    ui.label(if d.busy() {
+                        "正在读取…"
+                    } else {
+                        "请先刷新读数"
+                    });
                 }
-                Grid::new("values").striped(true).show(ui, |ui| {
-                    for v in &d.st.sensors {
-                        ui.label(&v.label);
-                        ui.label(v.value.map_or("—".into(), |x| format!("{x:.1}")));
-                        ui.label(if v.rpm { "RPM" } else { "°C" });
-                        ui.end_row();
-                    }
-                });
+                Grid::new("values")
+                    .striped(true)
+                    .spacing([16., 8.])
+                    .show(ui, |ui| {
+                        for v in &d.st.sensors {
+                            ui.label(&v.label);
+                            ui.colored_label(
+                                if v.value.is_some() { TEAL } else { RED },
+                                v.reading(),
+                            );
+                            ui.push_id(&v.label, |ui| {
+                                if !v.rpm {
+                                    ui.add_enabled_ui(edit, |ui| {
+                                        choose_sensor(ui, &mut d.c, &v.label)
+                                    });
+                                } else {
+                                    ui.label("风扇");
+                                }
+                            });
+                            ui.label(v.error.as_deref().unwrap_or(""));
+                            ui.end_row();
+                        }
+                    });
+                d.st.sync_temperature(&d.c);
             });
         if let Some(q) = self.confirm {
             Window::new("确认操作")
@@ -706,12 +828,12 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([1220., 735.])
+            .with_inner_size([1220., 835.])
             .with_min_inner_size([860., 650.]),
         ..Default::default()
     };
     eframe::run_native(
-        "Dell Fan Controller 4.0",
+        "Dell Fan Controller 4.0.1",
         opts,
         Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
     )

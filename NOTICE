@@ -10,3 +10,4 @@ Modified by the Multi-Server Edition contributors for multiple servers,
 temperature curves, sensor selection and configuration persistence.
 
 External IPMI tools and their dependencies are governed by their own licenses.
+Version 4.0 rewrites the GUI, control logic and IPMI integration in Rust. See THIRD-PARTY.txt.

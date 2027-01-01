@@ -1,0 +1,12 @@
+Dell Fan Controller - Multi-Server Edition
+Copyright (C) 2026 Dell Fan Controller contributors
+
+Based on dell_fans_controller by cw1997
+Copyright ©  2020
+https://github.com/cw1997/dell_fans_controller
+Licensed under the Apache License, Version 2.0.
+
+Modified by the Multi-Server Edition contributors for multiple servers,
+temperature curves, sensor selection and configuration persistence.
+
+External IPMI tools and their dependencies are governed by their own licenses.
